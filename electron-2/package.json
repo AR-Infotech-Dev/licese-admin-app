@@ -1,0 +1,66 @@
+{
+  "name": "ar-license-admin-electron-api",
+  "private": true,
+  "version": "2.0.0",
+  "main": "main.cjs",
+  "scripts": {
+    "dev": "concurrently \"npm --prefix ../frontend run dev\" \"wait-on http://localhost:5101 && electron .\"",
+    "start": "electron .",
+    "frontend_build": "npm --prefix ../frontend run build",
+    "dist": "npm run frontend_build && electron-builder"
+  },
+  "build": {
+    "appId": "com.arinfotech.licenseadmin.api",
+    "productName": "Sathi Connect Admin",
+    "directories": {
+      "output": "release 2.0.0"
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "splash.html",
+      ".env.example"
+    ],
+    "extraResources": [
+      {
+        "from": "../frontend/dist",
+        "to": "frontend/dist"
+      },
+      {
+        "from": "../backend",
+        "to": "backend",
+        "filter": [
+          "src/**/*",
+          "node_modules/**/*",
+          "package.json",
+          "package-lock.json",
+          ".env",
+          "schema.sql",
+          "migrations/**/*"
+        ]
+      },
+      {
+        "from": "../backend/keys",
+        "to": "keys"
+      },
+      {
+        "from": ".env",
+        "to": ".env",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "electron": "^41.3.0",
+    "electron-builder": "^26.8.1",
+    "wait-on": "^9.0.5"
+  }
+}

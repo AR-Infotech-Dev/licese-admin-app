@@ -7,6 +7,7 @@ import {
 
   Download,
   FileKey2,
+  Handshake,
   Inbox,
   KeyRound,
   LayoutDashboard,
@@ -14,12 +15,11 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  UserRoundPlus,
+  Search,
   Users,
   X,
 } from "lucide-react";
-
-const api = window.licenseAdmin;
+import { api } from "./apiClient";
 
 const today = new Date().toISOString().slice(0, 10);
 const nextYear = new Date(new Date().setFullYear(new Date().getFullYear() + 1))
@@ -43,8 +43,70 @@ const emptyLicense = {
   tallyLicense: "",
 };
 
+const emptyPartner = {
+  name: "",
+  firmName: "",
+  email: "",
+  phone: "",
+  supportContacts: "",
+  address: "",
+  city: "",
+  state: "",
+  gstin: "",
+  tallyPartnerType: "",
+  notes: "",
+};
+
 const buildLicenseNumber = (tallyLicense) =>
   String(tallyLicense || "").trim() ? `FSCLN${String(tallyLicense).trim().toUpperCase()}` : "";
+
+const PAGE_SIZE = 10;
+
+const matchesSearch = (item, query, fields) => {
+  const text = String(query || "").trim().toLowerCase();
+  if (!text) return true;
+  return fields.some((field) => String(field(item) || "").toLowerCase().includes(text));
+};
+
+function usePagination(items, pageSize = PAGE_SIZE) {
+  const [page, setPage] = useState(1);
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+
+  useEffect(() => {
+    setPage((currentPage) => Math.min(currentPage, totalPages));
+  }, [totalPages]);
+
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+
+  return {
+    page: safePage,
+    totalPages,
+    totalItems,
+    startIndex,
+    endIndex,
+    items: items.slice(startIndex, endIndex),
+    setPage,
+  };
+}
+
+const resolveRequestPartnerId = (request, agents = []) => {
+  if (request?.partnerDbId) return String(request.partnerDbId);
+
+  const reference = String(request?.partnerCode || request?.partnerReference || "").trim().toLowerCase();
+  if (!reference) return "";
+
+  const matchedPartner = agents.find((agent) => {
+    const code = String(agent.partnerId || agent.partnerCode || "").trim().toLowerCase();
+    const name = String(agent.name || "").trim().toLowerCase();
+    const firmName = String(agent.firmName || "").trim().toLowerCase();
+    return code === reference || name === reference || firmName === reference;
+  });
+
+  return matchedPartner ? String(matchedPartner.id) : "";
+};
 
 function LicenseAdminApp() {
   const [activeMenu, setActiveMenu] = useState("dashboard");
@@ -60,89 +122,127 @@ function LicenseAdminApp() {
   const [editActivation, setEditActivation] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  const loadData = async () => {
+  const loadData = async (targetMenu = activeMenu) => {
     setLoading(true);
-    const [
-      nextDashboard,
-      nextActivations,
-      nextActivationRequests,
-      nextCustomers,
-      nextAgents,
-      nextEmailStatus,
-    ] = await Promise.all([
-      api.getDashboard(),
-      api.listActivations(),
-      api.listActivationRequests(),
-      api.listCustomers(),
-      api.listAgents(),
-      api.getActivationEmailStatus(),
-    ]);
-    setDashboard(nextDashboard);
-    setActivations(nextActivations);
-    setActivationRequests(nextActivationRequests);
-    setCustomers(nextCustomers);
-    setAgents(nextAgents);
-    setEmailStatus(nextEmailStatus);
-    setLoading(false);
+    try {
+      if (targetMenu === "dashboard") {
+        const [nextDashboard, nextActivations] = await Promise.all([
+          api.getDashboard(),
+          api.listActivations(),
+        ]);
+        setDashboard(nextDashboard);
+        setActivations(nextActivations);
+      }
+
+      if (targetMenu === "activations") {
+        setActivations(await api.listActivations());
+      }
+
+      if (targetMenu === "requests") {
+        const [nextActivationRequests, nextEmailStatus] = await Promise.all([
+          api.listActivationRequests(),
+          api.getActivationEmailStatus(),
+        ]);
+        setActivationRequests(nextActivationRequests);
+        setEmailStatus(nextEmailStatus);
+      }
+
+      if (targetMenu === "customers") {
+        setCustomers(await api.listCustomers());
+      }
+
+      if (targetMenu === "agents") {
+        setAgents(await api.listAgents());
+      }
+    } catch (err) {
+      setEmailStatus({
+        enabled: false,
+        lastCheckedAt: null,
+        lastError: err.message || "Backend is not reachable",
+        lastDebug: "Start the backend API and refresh this page.",
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    loadData(activeMenu);
+  }, [activeMenu]);
 
   useEffect(() => {
+    if (activeMenu !== "requests") return undefined;
     if (!api.onActivationRequestsChanged) return undefined;
-    return api.onActivationRequestsChanged(() => loadData());
-  }, []);
+    return api.onActivationRequestsChanged(() => loadData("requests"));
+  }, [activeMenu]);
+
+  const ensurePartnersLoaded = async () => {
+    if (agents.length) return agents;
+    const nextAgents = await api.listAgents();
+    setAgents(nextAgents);
+    return nextAgents;
+  };
+
+  const openLicenseGenerator = async () => {
+    await ensurePartnersLoaded();
+    setGeneratorOpen(true);
+  };
+
+  const openRequestGenerator = async (request) => {
+    await ensurePartnersLoaded();
+    setRequestToGenerate(request);
+  };
 
   const menuItems = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     { id: "activations", label: "Activations", icon: FileKey2 },
     { id: "requests", label: "Activation Requests", icon: Inbox },
     { id: "customers", label: "Customers", icon: Users },
-    { id: "agents", label: "Agents", icon: UserRoundPlus },
+    { id: "agents", label: "Partners", icon: Handshake },
   ];
 
   return (
     <div className="admin-shell">
-      <aside className="admin-sidebar">
+      <header className="admin-topbar">
         <div className="brand-block">
-          <div className="brand-logo-slot">Logo</div>
+          <div className="brand-logo-slot">
+            <img src="/new logo.png" alt="Logo" />
+          </div>
           <div>
             <strong>License Admin</strong>
             <span>AR Infotech</span>
           </div>
         </div>
+        <div className="topbar-title">
+          <h1>AR Infotech License Generator</h1>
+          <p>Generate and manage customer license activations</p>
+        </div>
+        <button type="button" className="icon-action" onClick={loadData} title="Refresh">
+          <RefreshCw size={18} />
+        </button>
+      </header>
 
-        <nav className="admin-nav">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={activeMenu === item.id ? "active" : ""}
-                onClick={() => setActiveMenu(item.id)}
-              >
-                <Icon size={18} />
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
-      </aside>
+      <div className="admin-workspace">
+        <aside className="admin-sidebar">
+          <nav className="admin-nav">
+            {menuItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={activeMenu === item.id ? "active" : ""}
+                  onClick={() => setActiveMenu(item.id)}
+                >
+                  <Icon size={18} />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
 
-      <main className="admin-main">
-        <header className="admin-topbar">
-          <div className="topbar-logo-space">Logo</div>
-          <div>
-            <h1>AR Infotech License Generator</h1>
-            <p>Generate and manage customer license activations</p>
-          </div>
-          <button type="button" className="icon-action" onClick={loadData} title="Refresh">
-            <RefreshCw size={18} />
-          </button>
-        </header>
+        <main className="admin-main">
 
         <section className="admin-content">
           {activeMenu === "dashboard" && (
@@ -150,7 +250,7 @@ function LicenseAdminApp() {
               dashboard={dashboard}
               recentActivations={activations.slice(0, 5)}
               loading={loading}
-              onGenerate={() => setGeneratorOpen(true)}
+              onGenerate={openLicenseGenerator}
               onRenew={setRenewActivation}
               onEdit={setEditActivation}
               onOpenActivations={() => setActiveMenu("activations")}
@@ -161,7 +261,7 @@ function LicenseAdminApp() {
             <ActivationsView
               activations={activations}
               loading={loading}
-              onGenerate={() => setGeneratorOpen(true)}
+              onGenerate={openLicenseGenerator}
               onRenew={setRenewActivation}
               onEdit={setEditActivation}
             />
@@ -174,9 +274,9 @@ function LicenseAdminApp() {
               loading={loading}
               onRefresh={async () => {
                 await api.checkActivationEmail();
-                await loadData();
+                await loadData("requests");
               }}
-              onGenerate={setRequestToGenerate}
+              onGenerate={openRequestGenerator}
             />
           )}
 
@@ -185,18 +285,19 @@ function LicenseAdminApp() {
           )}
 
           {activeMenu === "agents" && (
-            <AgentsView agents={agents} loading={loading} onAgentCreated={loadData} />
+            <PartnersView partners={agents} loading={loading} onPartnerCreated={loadData} />
           )}
         </section>
-      </main>
+        </main>
+      </div>
 
       {isGeneratorOpen && (
         <LicenseGenerationPanel
           agents={agents}
           onClose={() => setGeneratorOpen(false)}
           onSaved={async () => {
-            await loadData();
             setActiveMenu("activations");
+            await loadData("activations");
           }}
         />
       )}
@@ -206,8 +307,8 @@ function LicenseAdminApp() {
           activation={renewActivation}
           onClose={() => setRenewActivation(null)}
           onSaved={async () => {
-            await loadData();
             setActiveMenu("activations");
+            await loadData("activations");
           }}
         />
       )}
@@ -215,10 +316,11 @@ function LicenseAdminApp() {
       {requestToGenerate && (
         <RequestLicensePanel
           request={requestToGenerate}
+          agents={agents}
           onClose={() => setRequestToGenerate(null)}
           onSaved={async () => {
-            await loadData();
             setActiveMenu("activations");
+            await loadData("activations");
           }}
         />
       )}
@@ -228,8 +330,8 @@ function LicenseAdminApp() {
           activation={editActivation}
           onClose={() => setEditActivation(null)}
           onSaved={async () => {
-            await loadData();
             setActiveMenu("activations");
+            await loadData("activations");
           }}
         />
       )}
@@ -264,8 +366,12 @@ function DashboardView({ dashboard, recentActivations, loading, onGenerate, onRe
           const Icon = card.icon;
           return (
             <article key={card.label} className="metric-card">
-              <Icon size={22} />
-              <span>{card.label}</span>
+              <div className="metric-card-title">
+                <span className="metric-icon">
+                  <Icon size={16} />
+                </span>
+                <span>{card.label}</span>
+              </div>
               <strong>{loading ? "-" : card.value}</strong>
             </article>
           );
@@ -289,6 +395,25 @@ function DashboardView({ dashboard, recentActivations, loading, onGenerate, onRe
 }
 
 function ActivationsView({ activations, loading, onGenerate, onRenew, onEdit }) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const visibleActivations = useMemo(
+    () =>
+      (loading ? [] : activations).filter((activation) =>
+        matchesSearch(activation, searchQuery, [
+          (item) => item.licenseNumber,
+          (item) => item.customerName,
+          (item) => item.company,
+          (item) => item.partnerCode,
+          (item) => item.partnerName,
+          (item) => item.partnerFirmName,
+          (item) => item.machineId,
+          (item) => item.tallyLicense,
+          (item) => item.status,
+        ])
+      ),
+    [activations, loading, searchQuery]
+  );
+
   return (
     <div className="view-stack">
       <div className="page-heading-row">
@@ -296,18 +421,22 @@ function ActivationsView({ activations, loading, onGenerate, onRenew, onEdit }) 
           <h2>Activations</h2>
           <p>List of generated customer license files.</p>
         </div>
-        <button type="button" className="primary-button" onClick={onGenerate}>
-          <Plus size={18} />
-          Generate New License
-        </button>
+        <div className="page-actions">
+          <SearchField value={searchQuery} onChange={setSearchQuery} placeholder="Search activations" />
+          <button type="button" className="primary-button" onClick={onGenerate}>
+            <Plus size={18} />
+            Generate New License
+          </button>
+        </div>
       </div>
 
       <section className="data-card">
         <ActivationTable
-          activations={loading ? [] : activations}
+          activations={visibleActivations}
           emptyText={loading ? "Loading activations..." : "No activations generated yet."}
           onRenew={onRenew}
           onEdit={onEdit}
+          paginated
         />
       </section>
     </div>
@@ -315,7 +444,30 @@ function ActivationsView({ activations, loading, onGenerate, onRenew, onEdit }) 
 }
 
 function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onGenerate }) {
+  const [searchQuery, setSearchQuery] = useState("");
   const pendingRequests = requests.filter((request) => request.status === "Pending");
+  const flaggedRequests = requests.filter((request) => request.status === "Flagged");
+  const visibleRequests = useMemo(
+    () =>
+      (loading ? [] : requests).filter((request) =>
+        matchesSearch(request, searchQuery, [
+          (item) => item.customerName,
+          (item) => item.requestType,
+          (item) => item.company,
+          (item) => item.partnerCode,
+          (item) => item.partnerReference,
+          (item) => item.referenceId,
+          (item) => item.machineId,
+          (item) => item.tallyLicense,
+          (item) => item.sourceEmail,
+          (item) => item.sourceSubject,
+          (item) => item.status,
+          (item) => item.requestFlag,
+        ])
+      ),
+    [requests, loading, searchQuery]
+  );
+  const pagination = usePagination(visibleRequests);
 
   return (
     <div className="view-stack">
@@ -324,10 +476,13 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
           <h2>Email Requests</h2>
           <p>Activation requests received from mailbox attachments.</p>
         </div>
-        <button type="button" className="primary-button" onClick={onRefresh}>
-          <MailCheck size={18} />
-          Check Mail
-        </button>
+        <div className="page-actions">
+          <SearchField value={searchQuery} onChange={setSearchQuery} placeholder="Search requests" />
+          <button type="button" className="primary-button" onClick={onRefresh}>
+            <MailCheck size={18} />
+            Check Mail
+          </button>
+        </div>
       </div>
 
       <section className="email-status-strip">
@@ -342,7 +497,10 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
         <div className="data-card-head">
           <div>
             <h3>Pending Queue</h3>
-            <p>{pendingRequests.length} request{pendingRequests.length === 1 ? "" : "s"} waiting</p>
+            <p>
+              {pendingRequests.length} pending
+              {flaggedRequests.length ? ` · ${flaggedRequests.length} flagged` : ""}
+            </p>
           </div>
         </div>
         <div className="table-wrap">
@@ -350,19 +508,26 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
             <thead>
               <tr>
                 <th>Customer</th>
+                <th>Type</th>
                 <th>Company</th>
+                <th>Partner ID</th>
+                <th>Reference ID</th>
                 <th>Machine Code</th>
                 <th>Tally License</th>
                 <th>Source</th>
+                <th>Flag</th>
                 <th>Status</th>
                 <th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {(loading ? [] : requests).map((request) => (
+              {pagination.items.map((request) => (
                 <tr key={request.id}>
                   <td>{request.customerName}</td>
+                  <td>{request.requestType || "Activation"}</td>
                   <td>{request.company}</td>
+                  <td>{request.partnerCode || request.partnerReference || "-"}</td>
+                  <td>{request.referenceId || "-"}</td>
                   <td className="mono-cell">{request.machineId}</td>
                   <td>{request.tallyLicense}</td>
                   <td>
@@ -372,7 +537,14 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
                     </div>
                   </td>
                   <td>
-                    <span className={`status-pill ${request.status === "Completed" ? "" : "pending"}`}>
+                    {request.requestFlag ? (
+                      <span className="status-pill flagged">{request.requestFlag}</span>
+                    ) : (
+                      "-"
+                    )}
+                  </td>
+                  <td>
+                    <span className={`status-pill ${request.status === "Flagged" ? "flagged" : request.status === "Completed" ? "" : "pending"}`}>
                       {request.status}
                     </span>
                   </td>
@@ -381,7 +553,7 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
                       type="button"
                       className="primary-button compact"
                       onClick={() => onGenerate(request)}
-                      disabled={request.status !== "Pending"}
+                      disabled={request.status !== "Pending" || Boolean(request.requestFlag)}
                     >
                       <KeyRound size={16} />
                       Generate
@@ -389,9 +561,9 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
                   </td>
                 </tr>
               ))}
-              {!requests.length && (
+              {!visibleRequests.length && (
                 <tr>
-                  <td colSpan={7} className="empty-cell">
+                  <td colSpan={11} className="empty-cell">
                     {loading ? "Loading requests..." : "No activation requests received yet."}
                   </td>
                 </tr>
@@ -399,17 +571,35 @@ function ActivationRequestsView({ requests, emailStatus, loading, onRefresh, onG
             </tbody>
           </table>
         </div>
+        <PaginationControls pagination={pagination} />
       </section>
     </div>
   );
 }
-function CustomersView({ loadData,customers, loading }) {
+function CustomersView({ loadData, customers, loading }) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const visibleCustomers = useMemo(
+    () =>
+      (loading ? [] : customers).filter((customer) =>
+        matchesSearch(customer, searchQuery, [
+          (item) => item.name,
+          (item) => item.company,
+          (item) => item.email,
+          (item) => item.phone,
+          (item) => item.partnerFirmName,
+          (item) => item.partnerName,
+          (item) => item.agentName,
+        ])
+      ),
+    [customers, loading, searchQuery]
+  );
+  const pagination = usePagination(visibleCustomers);
   const deleteCustomer = async (customerId) => {
     if (!customerId) {
       console.error("Customer id is required.");
       return;
     }
-    
+
     try {
       const res = await api.deleteCustomer(customerId);
       if (res.success) {
@@ -427,6 +617,7 @@ function CustomersView({ loadData,customers, loading }) {
           <h2>Customers</h2>
           <p>Customers saved during license generation.</p>
         </div>
+        <SearchField value={searchQuery} onChange={setSearchQuery} placeholder="Search customers" />
       </div>
 
       <section className="data-card">
@@ -438,22 +629,25 @@ function CustomersView({ loadData,customers, loading }) {
                 <th>Company</th>
                 <th>Email</th>
                 <th>Phone</th>
-                <th>Agent</th>
+                <th>Partner</th>
                 <th>Created</th>
                 <th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {customers.map((customer) => (
+              {pagination.items.map((customer) => (
                 <tr className="group" key={customer.id}>
                   <td>{customer.name}</td>
                   <td>{customer.company}</td>
                   <td>{customer.email || "-"}</td>
                   <td>{customer.phone || "-"}</td>
-                  <td>{customer.agentName || "-"}</td>
+                  <td>{customer.partnerFirmName || customer.partnerName || customer.agentName || "-"}</td>
                   <td>{formatDate(customer.createdAt || customer.created_at)}</td>
                   <td>
-                    <button className="opacity-0 group-hover:opacity-100 transition-opacity duration-200 cursor-pointer"
+                    <button
+                      type="button"
+                      className="table-icon-button danger"
+                      title="Delete customer"
                       onClick={() => {
                         const confirmed = window.confirm("Do you want to delete this customer?");
                         if (confirmed) {
@@ -461,12 +655,12 @@ function CustomersView({ loadData,customers, loading }) {
                         }
                       }}
                     >
-                      <Trash2 color="#ff5454" size={21} />
+                      <Trash2 size={16} />
                     </button>
                   </td>
                 </tr>
               ))}
-              {!customers.length && (
+              {!visibleCustomers.length && (
                 <tr>
                   <td colSpan={7} className="empty-cell">
                     {loading ? "Loading customers..." : "No customers saved yet."}
@@ -476,34 +670,110 @@ function CustomersView({ loadData,customers, loading }) {
             </tbody>
           </table>
         </div>
+        <PaginationControls pagination={pagination} />
       </section>
     </div>
   );
 }
 
-function AgentsView({ agents, loading, onAgentCreated }) {
-  const [agent, setAgent] = useState({ name: "", email: "", phone: "", notes: "" });
+function PartnersView({ partners, loading, onPartnerCreated }) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [isCreateOpen, setCreateOpen] = useState(false);
+  const [editingPartnerId, setEditingPartnerId] = useState(null);
+  const [partner, setPartner] = useState(emptyPartner);
   const [error, setError] = useState("");
+  const [emailNotice, setEmailNotice] = useState(null);
   const [saving, setSaving] = useState(false);
+  const visiblePartners = useMemo(
+    () =>
+      (loading ? [] : partners).filter((item) =>
+        matchesSearch(item, searchQuery, [
+          (partnerItem) => partnerItem.partnerId,
+          (partnerItem) => partnerItem.partnerCode,
+          (partnerItem) => partnerItem.name,
+          (partnerItem) => partnerItem.firmName,
+          (partnerItem) => partnerItem.email,
+          (partnerItem) => partnerItem.phone,
+          (partnerItem) => partnerItem.supportContacts,
+          (partnerItem) => partnerItem.tallyPartnerType,
+          (partnerItem) => partnerItem.city,
+          (partnerItem) => partnerItem.state,
+        ])
+      ),
+    [partners, loading, searchQuery]
+  );
+  const pagination = usePagination(visiblePartners);
 
-  const updateAgent = (field, value) => {
-    setAgent((current) => ({ ...current, [field]: value }));
+  const updatePartner = (field, value) => {
+    setPartner((current) => ({ ...current, [field]: value }));
     setError("");
   };
 
-  const saveAgent = async () => {
-    if (!agent.name.trim()) {
-      setError("Agent name is required.");
+  const resetPartnerForm = () => {
+    setPartner(emptyPartner);
+    setEditingPartnerId(null);
+    setCreateOpen(false);
+    setError("");
+  };
+
+  const openCreatePartner = () => {
+    setPartner(emptyPartner);
+    setEditingPartnerId(null);
+    setEmailNotice(null);
+    setCreateOpen(true);
+  };
+
+  const openEditPartner = (item) => {
+    setPartner({
+      id: item.id,
+      name: item.name || "",
+      firmName: item.firmName || "",
+      email: item.email || "",
+      phone: item.phone || "",
+      supportContacts: item.supportContacts || "",
+      address: item.address || "",
+      city: item.city || "",
+      state: item.state || "",
+      gstin: item.gstin || "",
+      tallyPartnerType: item.tallyPartnerType || "",
+      notes: item.notes || "",
+    });
+    setEditingPartnerId(item.id);
+    setEmailNotice(null);
+    setError("");
+    setCreateOpen(true);
+  };
+
+  const deletePartner = async (item) => {
+    const confirmed = window.confirm(`Delete partner ${item.partnerId || item.partnerCode || item.name}?`);
+    if (!confirmed) return;
+
+    try {
+      await api.deleteAgent(item.id);
+      await onPartnerCreated();
+    } catch (err) {
+      setError(err.message || "Unable to delete partner.");
+    }
+  };
+
+  const savePartner = async () => {
+    if (!partner.name.trim() || !partner.firmName.trim()) {
+      setError("Partner name and firm name are required.");
       return;
     }
 
     setSaving(true);
     try {
-      await api.createAgent(agent);
-      setAgent({ name: "", email: "", phone: "", notes: "" });
-      await onAgentCreated();
+      const savedPartner = editingPartnerId
+        ? await api.updateAgent({ ...partner, id: editingPartnerId })
+        : await api.createAgent(partner);
+      setPartner(emptyPartner);
+      setEditingPartnerId(null);
+      setEmailNotice(editingPartnerId ? null : savedPartner?.email || null);
+      await onPartnerCreated();
+      setCreateOpen(false);
     } catch (err) {
-      setError(err.message || "Unable to save agent.");
+      setError(err.message || "Unable to save partner.");
     } finally {
       setSaving(false);
     }
@@ -513,137 +783,284 @@ function AgentsView({ agents, loading, onAgentCreated }) {
     <div className="view-stack">
       <div className="page-heading-row">
         <div>
-          <h2>Agents</h2>
-          <p>Add agents and link them with customers during license generation.</p>
+          <h2>Partners</h2>
+          <p>Add Tally partners and link them with customers during license generation.</p>
+        </div>
+        <div className="page-actions">
+          <SearchField value={searchQuery} onChange={setSearchQuery} placeholder="Search partners" />
+          <button type="button" className="primary-button" onClick={openCreatePartner}>
+            <Plus size={18} />
+            Add New Partner
+          </button>
         </div>
       </div>
 
-      <section className="data-card agent-create-card">
-        <div className="data-card-head">
-          <div>
-            <h3>Add Agent</h3>
-            <p>Create an agent profile for customer linking.</p>
+      {emailNotice && (
+        <p className={`email-delivery ${emailNotice.sent ? "sent" : "failed"}`}>
+          {emailNotice.sent
+            ? "Partner welcome email sent."
+            : `Partner saved, but email was not sent: ${emailNotice.error}`}
+        </p>
+      )}
+
+      {isCreateOpen && (
+        <section className="data-card agent-create-card">
+          <div className="data-card-head">
+            <div>
+              <h3>{editingPartnerId ? "Edit Partner" : "Add Partner"}</h3>
+              <p>Create a partner profile with firm and Tally partner details.</p>
+            </div>
+            <button type="button" className="ghost-button" onClick={resetPartnerForm}>
+              Cancel
+            </button>
           </div>
-        </div>
-        <div className="agent-form">
-          {error && <div className="form-error wide">{error}</div>}
-          <Field label="Agent Name" value={agent.name} onChange={(value) => updateAgent("name", value)} />
-          <Field label="Email" value={agent.email} onChange={(value) => updateAgent("email", value)} />
-          <Field label="Phone" value={agent.phone} onChange={(value) => updateAgent("phone", value)} />
-          <label className="form-field">
-            <span>Notes</span>
-            <textarea value={agent.notes} onChange={(event) => updateAgent("notes", event.target.value)} />
-          </label>
-          <button type="button" className="primary-button" onClick={saveAgent} disabled={saving}>
-            <Plus size={18} />
-            {saving ? "Saving..." : "Add Agent"}
-          </button>
-        </div>
-      </section>
+          <div className="agent-form">
+            {error && <div className="form-error wide">{error}</div>}
+            <Field label="Partner Name" value={partner.name} onChange={(value) => updatePartner("name", value)} />
+            <Field label="Firm Name" value={partner.firmName} onChange={(value) => updatePartner("firmName", value)} />
+            <Field label="Email" value={partner.email} onChange={(value) => updatePartner("email", value)} />
+            <Field label="Phone" value={partner.phone} onChange={(value) => updatePartner("phone", value)} />
+            <Field
+              label="Support Contacts"
+              value={partner.supportContacts}
+              onChange={(value) => updatePartner("supportContacts", value)}
+              placeholder="9876543210, support@example.com"
+              wide
+            />
+            <Field label="City" value={partner.city} onChange={(value) => updatePartner("city", value)} />
+            <Field label="State" value={partner.state} onChange={(value) => updatePartner("state", value)} />
+            <Field label="GSTIN" value={partner.gstin} onChange={(value) => updatePartner("gstin", value)} />
+            <SelectField label="Tally Partner Type"
+              value={partner.tallyPartnerType}
+              onChange={(value) => updatePartner("tallyPartnerType", value)}
+              options={[
+                { value: "Tally Certified Partner", label: "Tally Certified Partner" },
+                { value: "Tally Service Partner", label: "Tally Service Partner" },
+                { value: "Tally Sales Partner", label: "Tally Sales Partner" },
+                { value: "Tally Implementation Partner", label: "Tally Implementation Partner" },
+              ]}
+              placeholder="Select type"
+            />
+            <label className="form-field wide">
+              <span>Address</span>
+              <textarea value={partner.address} onChange={(event) => updatePartner("address", event.target.value)} />
+            </label>
+            <label className="form-field">
+              <span>Notes</span>
+              <textarea value={partner.notes} onChange={(event) => updatePartner("notes", event.target.value)} />
+            </label>
+            <button type="button" className="primary-button" onClick={savePartner} disabled={saving}>
+              {editingPartnerId ? <Pencil size={18} /> : <Plus size={18} />}
+              {saving ? "Saving..." : editingPartnerId ? "Save Changes" : "Add Partner"}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="data-card">
         <div className="table-wrap">
           <table className="admin-table">
             <thead>
               <tr>
+                <th>Partner ID</th>
                 <th>Name</th>
+                <th>Firm</th>
                 <th>Email</th>
                 <th>Phone</th>
-                <th>Notes</th>
+                <th>Support</th>
+                <th>Type</th>
+                <th>City</th>
                 <th>Created</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {agents.map((item) => (
+              {pagination.items.map((item) => (
                 <tr key={item.id}>
+                  <td>{item.partnerId || item.partnerCode || "-"}</td>
                   <td>{item.name}</td>
+                  <td>{item.firmName || "-"}</td>
                   <td>{item.email || "-"}</td>
                   <td>{item.phone || "-"}</td>
-                  <td>{item.notes || "-"}</td>
+                  <td>{item.supportContacts || "-"}</td>
+                  <td>{item.tallyPartnerType || "-"}</td>
+                  <td>{item.city || "-"}</td>
                   <td>{formatDate(item.createdAt)}</td>
+                  <td>
+                    <div className="table-actions">
+                      <button
+                        type="button"
+                        className="table-icon-button"
+                        onClick={() => openEditPartner(item)}
+                        title="Edit partner"
+                      >
+                        <Pencil size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        className="table-icon-button danger"
+                        onClick={() => deletePartner(item)}
+                        title="Delete partner"
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+                  </td>
                 </tr>
               ))}
-              {!agents.length && (
+              {!visiblePartners.length && (
                 <tr>
-                  <td colSpan={5} className="empty-cell">
-                    {loading ? "Loading agents..." : "No agents saved yet."}
+                  <td colSpan={10} className="empty-cell">
+                    {loading ? "Loading partners..." : "No partners saved yet."}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+        <PaginationControls pagination={pagination} />
       </section>
     </div>
   );
 }
 
-function ActivationTable({ activations, emptyText, onRenew, onEdit }) {
+function ActivationTable({ activations, emptyText, onRenew, onEdit, paginated = false }) {
+  const pagination = usePagination(activations);
+  const visibleActivations = paginated ? pagination.items : activations;
+
   return (
-    <div className="table-wrap">
-      <table className="admin-table">
-        <thead>
-          <tr>
-            <th>License No</th>
-            <th>Customer</th>
-            <th>Company</th>
-            <th>Machine Code</th>
-            <th>Tally License</th>
-            <th>Expiry</th>
-            <th>Status</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          {activations.map((activation) => (
-            <tr key={activation.id}>
-              <td>{activation.licenseNumber}</td>
-              <td>{activation.customerName}</td>
-              <td>{activation.company}</td>
-              <td className="mono-cell">{activation.machineId}</td>
-              <td>{activation.tallyLicense}</td>
-              <td>{formatDate(activation.endDate)}</td>
-              <td>
-                <span className={`status-pill ${activation.status === "Expired" ? "expired" : ""}`}>
-                  {activation.status}
-                </span>
-              </td>
-              <td>
-                <div className="table-actions">
-                  <button
-                    type="button"
-                    className="table-icon-button"
-                    onClick={() => onEdit?.(activation)}
-                    title="Edit activation"
-                  >
-                    <Pencil size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    className="table-icon-button"
-                    onClick={() => downloadText(`${activation.licenseNumber}.lic`, activation.licenseJson)}
-                    title="Download license file"
-                  >
-                    <Download size={16} />
-                  </button>
-                  {activation.status === "Expired" && (
-                    <button type="button" className="renew-button" onClick={() => onRenew?.(activation)}>
-                      Renew
-                    </button>
-                  )}
-                </div>
-              </td>
-            </tr>
-          ))}
-          {!activations.length && (
+    <>
+      <div className="table-wrap">
+        <table className="admin-table">
+          <thead>
             <tr>
-              <td colSpan={8} className="empty-cell">
-                {emptyText}
-              </td>
+              <th>License No</th>
+              <th>Customer</th>
+              <th>Company</th>
+              <th>Partner ID</th>
+              <th>Machine Code</th>
+              <th>Tally License</th>
+              <th>Expiry</th>
+              <th>Status</th>
+              <th>Action</th>
             </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {visibleActivations.map((activation) => (
+              <tr key={activation.id}>
+                <td>{activation.licenseNumber}</td>
+                <td>{activation.customerName}</td>
+                <td>{activation.company}</td>
+                <td>{activation.partnerCode || "-"}</td>
+                <td className="mono-cell">{activation.machineId}</td>
+                <td>{activation.tallyLicense}</td>
+                <td>{formatDate(activation.endDate)}</td>
+                <td>
+                  <span className={`status-pill ${activation.status === "Expired" ? "expired" : ""}`}>
+                    {activation.status}
+                  </span>
+                </td>
+                <td>
+                  <div className="table-actions">
+                    <button
+                      type="button"
+                      className="table-icon-button"
+                      onClick={() => onEdit?.(activation)}
+                      title="Edit activation"
+                    >
+                      <Pencil size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      className="table-icon-button"
+                      onClick={() => downloadText(`${activation.licenseNumber}.lic`, activation.licenseJson)}
+                      title="Download license file"
+                    >
+                      <Download size={16} />
+                    </button>
+                    {activation.status === "Expired" && (
+                      <button type="button" className="renew-button" onClick={() => onRenew?.(activation)}>
+                        Renew
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {!activations.length && (
+              <tr>
+                <td colSpan={9} className="empty-cell">
+                  {emptyText}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {paginated && <PaginationControls pagination={pagination} />}
+    </>
+  );
+}
+
+function SearchField({ value, onChange, placeholder }) {
+  return (
+    <label className="search-field">
+      <Search size={14} />
+      <input
+        type="search"
+        value={value}
+        placeholder={placeholder || "Search"}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function PaginationControls({ pagination }) {
+  if (pagination.totalItems <= PAGE_SIZE) return null;
+
+  return (
+    <div className="pagination-bar">
+      <span>
+        Showing {pagination.startIndex + 1}-{pagination.endIndex} of {pagination.totalItems}
+      </span>
+      <div className="pagination-actions">
+        <button
+          type="button"
+          className="ghost-button compact"
+          onClick={() => pagination.setPage(1)}
+          disabled={pagination.page === 1}
+        >
+          First
+        </button>
+        <button
+          type="button"
+          className="ghost-button compact"
+          onClick={() => pagination.setPage((page) => Math.max(1, page - 1))}
+          disabled={pagination.page === 1}
+        >
+          Prev
+        </button>
+        <strong>
+          Page {pagination.page} of {pagination.totalPages}
+        </strong>
+        <button
+          type="button"
+          className="ghost-button compact"
+          onClick={() => pagination.setPage((page) => Math.min(pagination.totalPages, page + 1))}
+          disabled={pagination.page === pagination.totalPages}
+        >
+          Next
+        </button>
+        <button
+          type="button"
+          className="ghost-button compact"
+          onClick={() => pagination.setPage(pagination.totalPages)}
+          disabled={pagination.page === pagination.totalPages}
+        >
+          Last
+        </button>
+      </div>
     </div>
   );
 }
@@ -721,7 +1138,7 @@ function EditActivationPanel({ activation, onClose, onSaved }) {
 
         {!generated && (
           <div className="form-grid renew-form">
-            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => {}} wide readOnly />
+            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => { }} wide readOnly />
             <Field label="Machine Code" value={form.machineId} onChange={(value) => updateForm("machineId", value)} wide />
             <Field label="Tally License" value={form.tallyLicense} onChange={(value) => updateForm("tallyLicense", value)} wide />
             <Field label="Start Date" type="date" value={form.startDate} onChange={(value) => updateForm("startDate", value)} />
@@ -799,7 +1216,7 @@ function RenewLicensePanel({ activation, onClose, onSaved }) {
         licenseJson: nextLicense.licenseJson,
       });
 
-      setGenerated({ ...nextLicense, email: savedLicense?.email });
+      setGenerated({ ...(savedLicense?.generatedLicense || nextLicense), email: savedLicense?.email });
       await onSaved();
     } catch (err) {
       setError(err.message || "Unable to renew license.");
@@ -825,7 +1242,7 @@ function RenewLicensePanel({ activation, onClose, onSaved }) {
 
         {!generated && (
           <div className="form-grid renew-form">
-            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => {}} wide readOnly />
+            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => { }} wide readOnly />
             <Field label="Machine Code" value={form.machineId} onChange={(value) => updateForm("machineId", value)} wide />
             <Field label="Tally License" value={form.tallyLicense} onChange={(value) => updateForm("tallyLicense", value)} wide />
             <Field label="New Start Date" type="date" value={form.startDate} onChange={(value) => updateForm("startDate", value)} />
@@ -863,8 +1280,10 @@ function RenewLicensePanel({ activation, onClose, onSaved }) {
   );
 }
 
-function RequestLicensePanel({ request, onClose, onSaved }) {
+function RequestLicensePanel({ request, agents, onClose, onSaved }) {
+  const requestType = request.requestType || "Activation";
   const [form, setForm] = useState({
+    partnerId: resolveRequestPartnerId(request, agents),
     licenseNumber: buildLicenseNumber(request.tallyLicense),
     machineId: request.machineId || "",
     tallyLicense: request.tallyLicense || "",
@@ -902,6 +1321,8 @@ function RequestLicensePanel({ request, onClose, onSaved }) {
       const savedLicense = await api.createLicense({
         requestId: request.id,
         customerId: request.customerId,
+        partnerId: form.partnerId || request.partnerDbId || "",
+        referenceId: request.referenceId || "",
         licenseNumber: nextLicense.payload.licenseNumber,
         machineId: nextLicense.payload.machineId,
         tallyLicense: nextLicense.payload.tallyLicense,
@@ -911,7 +1332,7 @@ function RequestLicensePanel({ request, onClose, onSaved }) {
         licenseJson: nextLicense.licenseJson,
       });
 
-      setGenerated({ ...nextLicense, email: savedLicense?.email });
+      setGenerated({ ...(savedLicense?.generatedLicense || nextLicense), email: savedLicense?.email });
       await onSaved();
     } catch (err) {
       setError(err.message || "Unable to generate license from request.");
@@ -925,7 +1346,7 @@ function RequestLicensePanel({ request, onClose, onSaved }) {
       <section className="generation-panel">
         <div className="panel-head">
           <div>
-            <h2>Generate From Request</h2>
+            <h2>Generate From {requestType} Request</h2>
             <p>{request.customerName} · {request.company}</p>
           </div>
           <button type="button" className="icon-action" onClick={onClose} title="Close">
@@ -940,11 +1361,31 @@ function RequestLicensePanel({ request, onClose, onSaved }) {
             <div className="saved-customer wide">
               <Inbox size={18} />
               <div>
-                <strong>{request.sourceSubject || "Activation request email"}</strong>
-                <span>{request.sourceEmail || formatDateTime(request.createdAt)}</span>
+                <strong>{request.sourceSubject || `${requestType} request`}</strong>
+                <span>
+                  {request.sourceEmail || formatDateTime(request.createdAt)}
+                  {(request.partnerCode || request.partnerReference) ? ` · ${request.partnerCode || request.partnerReference}` : ""}
+                  {request.referenceId ? ` · Ref: ${request.referenceId}` : ""}
+                </span>
               </div>
             </div>
-            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => {}} wide readOnly />
+            <SelectField
+              label="Partnersss"
+              value={form.partnerId}
+              disabled={true}
+              onChange={(value) => updateForm("partnerId", value)}
+              options={agents.map((agent) => ({
+                value: String(agent.id),
+                label: agent.partnerId || agent.partnerCode
+                  ? `${agent.partnerId || agent.partnerCode} - ${agent.firmName || agent.name}`
+                  : agent.firmName
+                    ? `${agent.firmName} - ${agent.name}`
+                    : agent.name,
+              }))}
+              placeholder={request.partnerReference ? `Unmatched: ${request.partnerReference}` : "No partner"}
+              wide
+            />
+            <Field label="License Number" value={buildLicenseNumber(form.tallyLicense)} onChange={() => { }} wide readOnly />
             <Field label="Machine Code" value={form.machineId} onChange={(value) => updateForm("machineId", value)} wide />
             <Field label="Tally License" value={form.tallyLicense} onChange={(value) => updateForm("tallyLicense", value)} wide />
             <Field label="Start Date" type="date" value={form.startDate} onChange={(value) => updateForm("startDate", value)} />
@@ -1061,7 +1502,7 @@ function LicenseGenerationPanel({ agents, onClose, onSaved }) {
         licenseJson: nextLicense.licenseJson,
       });
 
-      setGenerated({ ...nextLicense, email: savedLicense?.email });
+      setGenerated({ ...(savedLicense?.generatedLicense || nextLicense), email: savedLicense?.email });
       await onSaved();
       setStep(3);
     } catch (err) {
@@ -1095,11 +1536,14 @@ function LicenseGenerationPanel({ agents, onClose, onSaved }) {
         {step === 1 && (
           <div className="form-grid">
             <SelectField
-              label="Agent"
+              label="Partner"
               value={customer.agentId}
               onChange={(value) => updateCustomer("agentId", value)}
-              options={agents.map((agent) => ({ value: String(agent.id), label: agent.name }))}
-              placeholder="No agent"
+              options={agents.map((agent) => ({
+                value: String(agent.id),
+                label: agent.firmName ? `${agent.firmName} - ${agent.name}` : agent.name,
+              }))}
+              placeholder="No partner"
               wide
             />
             <Field label="Customer Name" value={customer.name} onChange={(value) => updateCustomer("name", value)} />
@@ -1125,7 +1569,7 @@ function LicenseGenerationPanel({ agents, onClose, onSaved }) {
                 <span>{savedCustomer?.company}</span>
               </div>
             </div>
-            <Field label="License Number" value={buildLicenseNumber(licenseForm.tallyLicense)} onChange={() => {}} readOnly />
+            <Field label="License Number" value={buildLicenseNumber(licenseForm.tallyLicense)} onChange={() => { }} readOnly />
             <Field label="Machine Code" value={licenseForm.machineId} onChange={(value) => updateLicense("machineId", value)} />
             <Field label="Start Date" type="date" value={licenseForm.startDate} onChange={(value) => updateLicense("startDate", value)} />
             <Field label="End Date" type="date" value={licenseForm.endDate} onChange={(value) => updateLicense("endDate", value)} />
@@ -1163,13 +1607,14 @@ function LicenseGenerationPanel({ agents, onClose, onSaved }) {
   );
 }
 
-function Field({ label, value, onChange, type = "text", wide = false, readOnly = false }) {
+function Field({ label, value, onChange, type = "text", wide = false, readOnly = false, placeholder = "" }) {
   return (
     <label className={`form-field ${wide ? "wide" : ""}`}>
       <span>{label}</span>
       <input
         type={type}
         value={value}
+        placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
         readOnly={readOnly}
       />
@@ -1177,11 +1622,11 @@ function Field({ label, value, onChange, type = "text", wide = false, readOnly =
   );
 }
 
-function SelectField({ label, value, onChange, options, placeholder, wide = false }) {
+function SelectField({ label, value, onChange, options, disabled = false, placeholder, wide = false }) {
   return (
     <label className={`form-field ${wide ? "wide" : ""}`}>
       <span>{label}</span>
-      <select value={value} onChange={(event) => onChange(event.target.value)}>
+      <select value={value} disabled onChange={(event) => onChange(event.target.value)}>
         <option value="">{placeholder}</option>
         {options.map((option) => (
           <option key={option.value} value={option.value}>

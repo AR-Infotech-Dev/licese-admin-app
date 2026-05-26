@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld("licenseAdmin", {
   listCustomers: () => ipcRenderer.invoke("customers:list"),
   listAgents: () => ipcRenderer.invoke("agents:list"),
   createAgent: (agent) => ipcRenderer.invoke("agents:create", agent),
+  updateAgent: (agent) => ipcRenderer.invoke("agents:update", agent),
+  deleteAgent: (agentId) => ipcRenderer.invoke("agents:delete", agentId),
   deleteCustomer: (customerId) => ipcRenderer.invoke("customers:delete", customerId),
   createCustomer: (customer) => ipcRenderer.invoke("customers:create", customer),
   generateLicense: (licenseForm) => ipcRenderer.invoke("licenses:generate", licenseForm),

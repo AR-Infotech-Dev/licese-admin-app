@@ -6,4 +6,6 @@ logs/*.json
 node_modules/
 build/
 dist/
-release 0.0.1
+electron/release 0.0.1
+electron/release 0.0.2
+electron-2/release 2.0.0

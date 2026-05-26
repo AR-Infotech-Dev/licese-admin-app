@@ -1,0 +1,53 @@
+{
+  "name": "ar-license-admin-electron",
+  "private": true,
+  "version": "1.0.0",
+  "main": "main.cjs",
+  "scripts": {
+    "dev": "npm --prefix ../electron-2 run dev",
+    "start": "npm --prefix ../electron-2 run start",
+    "frontend_build": "npm --prefix ../electron-2 run frontend_build",
+    "dist": "npm --prefix ../electron-2 run dist",
+    "generate:private": "openssl genrsa -out ./keys/private.pem 4096",
+    "generate:public": "openssl rsa -in ./keys/private.pem -pubout -out ./keys/public.pem",
+    "generate:keys": "npm run generate:private && npm run generate:public"
+  },
+  "build": {
+    "appId": "com.arinfotech.licenseadmin",
+    "productName": "AR Infotech License Admin",
+    "directories": {
+      "output": "release 0.0.2"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "splash.html",
+      "new logo.png"
+    ],
+    "extraResources": [
+      {
+        "from": "../frontend/dist",
+        "to": "frontend/dist"
+      },
+      {
+        "from": "keys",
+        "to": "keys"
+      },
+      {
+        "from": ".env",
+        "to": ".env"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": "nsis"
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "electron": "^41.3.0",
+    "electron-builder": "^26.8.1",
+    "wait-on": "^9.0.5"
+  }
+}

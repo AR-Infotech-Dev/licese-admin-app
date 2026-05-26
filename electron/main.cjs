@@ -37,8 +37,15 @@ const LICENSE_SALT = "ar-infotech-license-salt-v1";
 const encoder = new TextEncoder();
 
 function loadEnvFile({ override = false } = {}) {
-  const envPath = path.join(__dirname, "../.env");
-  if (!fs.existsSync(envPath)) return;
+  const possibleEnvPaths = [
+    path.join(__dirname, ".env"),
+    path.join(__dirname, "../.env"),
+    path.join(process.resourcesPath || "", ".env"),
+    path.join(app.getPath("userData"), ".env"),
+    path.join(path.dirname(app.getPath("exe")), ".env"),
+  ];
+  const envPath = possibleEnvPaths.find((candidate) => candidate && fs.existsSync(candidate));
+  if (!envPath) return;
 
   const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
   for (const line of lines) {
@@ -100,7 +107,8 @@ async function deriveAesKey() {
 }
 
 function getPrivateKey() {
-  return fs.readFileSync(path.join(__dirname, "../keys/private.pem"), "utf8");
+  const keyBasePath = app.isPackaged ? process.resourcesPath : __dirname;
+  return fs.readFileSync(path.join(keyBasePath, "keys/private.pem"), "utf8");
 }
 
 function createLicensePayload(form) {
@@ -113,6 +121,10 @@ function createLicensePayload(form) {
     startDate: form.startDate,
     endDate: form.endDate,
     tallyLicense,
+    partnerId: String(form.partnerCode || form.partnerId || "").trim(),
+    partnerName: String(form.partnerName || "").trim(),
+    partnerFirmName: String(form.partnerFirmName || "").trim(),
+    partnerSupportContacts: String(form.partnerSupportContacts || form.supportContacts || "").trim(),
     issuedAt: nowIso(),
     issuer: "AR Infotech",
   };
@@ -191,9 +203,17 @@ async function initDatabase() {
 
     CREATE TABLE IF NOT EXISTS agents (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      partner_id TEXT,
+      firm_name TEXT,
       name TEXT NOT NULL,
       email TEXT,
       phone TEXT,
+      support_contacts TEXT,
+      address TEXT,
+      city TEXT,
+      state TEXT,
+      gstin TEXT,
+      tally_partner_type TEXT,
       notes TEXT,
       created_at TEXT NOT NULL
     );
@@ -201,6 +221,9 @@ async function initDatabase() {
     CREATE TABLE IF NOT EXISTS licenses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       customer_id INTEGER NOT NULL,
+      partner_id INTEGER,
+      partner_code TEXT,
+      partner_name TEXT,
       license_number TEXT NOT NULL,
       machine_id TEXT NOT NULL,
       tally_license TEXT NOT NULL,
@@ -210,12 +233,15 @@ async function initDatabase() {
       license_json TEXT NOT NULL,
       status TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      FOREIGN KEY(customer_id) REFERENCES customers(id)
+      FOREIGN KEY(customer_id) REFERENCES customers(id),
+      FOREIGN KEY(partner_id) REFERENCES agents(id)
     );
 
     CREATE TABLE IF NOT EXISTS activation_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       customer_id INTEGER,
+      partner_id INTEGER,
+      partner_reference TEXT,
       customer_name TEXT NOT NULL,
       company TEXT NOT NULL,
       email TEXT,
@@ -242,10 +268,45 @@ async function initDatabase() {
     db.exec("ALTER TABLE customers ADD COLUMN agent_id INTEGER");
   }
 
+  const agentColumns = allRows("PRAGMA table_info(agents)");
+  const agentColumnNames = agentColumns.map((column) => column.name);
+  const agentMigrations = [
+    ["partner_id", "TEXT"],
+    ["firm_name", "TEXT"],
+    ["support_contacts", "TEXT"],
+    ["address", "TEXT"],
+    ["city", "TEXT"],
+    ["state", "TEXT"],
+    ["gstin", "TEXT"],
+    ["tally_partner_type", "TEXT"],
+  ];
+
+  for (const [name, type] of agentMigrations) {
+    if (!agentColumnNames.includes(name)) {
+      db.exec(`ALTER TABLE agents ADD COLUMN ${name} ${type}`);
+    }
+  }
+
+  const licenseColumns = allRows("PRAGMA table_info(licenses)");
+  const licenseColumnNames = licenseColumns.map((column) => column.name);
+  const licenseMigrations = [
+    ["partner_id", "INTEGER"],
+    ["partner_code", "TEXT"],
+    ["partner_name", "TEXT"],
+  ];
+
+  for (const [name, type] of licenseMigrations) {
+    if (!licenseColumnNames.includes(name)) {
+      db.exec(`ALTER TABLE licenses ADD COLUMN ${name} ${type}`);
+    }
+  }
+
   const requestColumns = allRows("PRAGMA table_info(activation_requests)");
   const requestColumnNames = requestColumns.map((column) => column.name);
   const requestMigrations = [
     ["customer_id", "INTEGER"],
+    ["partner_id", "INTEGER"],
+    ["partner_reference", "TEXT"],
     ["customer_name", "TEXT"],
     ["company", "TEXT"],
     ["email", "TEXT"],
@@ -300,6 +361,17 @@ function getLicenseStatus(endDate) {
   return new Date() > new Date(endDate) ? "Expired" : "Active";
 }
 
+function getPartnerDateCode(date = new Date()) {
+  const year = String(date.getFullYear()).slice(-2);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
+function buildPartnerCode(id) {
+  return `FSCP-${getPartnerDateCode()}-${String(id).padStart(3, "0")}`;
+}
+
 function getEmailConfig() {
   loadEnvFile({ override: true });
 
@@ -316,7 +388,7 @@ function getEmailConfig() {
     password,
     tls: tlsEnabled,
     mailbox: process.env.EMAIL_IMAP_MAILBOX || process.env.IMAP_MAILBOX || "INBOX",
-    pollMs: Number(process.env.EMAIL_POLL_MS || process.env.IMAP_POLL_MS || 120000),
+    pollMs: Number(process.env.EMAIL_POLL_MS || process.env.IMAP_POLL_MS || 30000),
     lookbackDays: Number(process.env.EMAIL_LOOKBACK_DAYS || process.env.IMAP_LOOKBACK_DAYS || 14),
     subjectKeywords: String(
       process.env.EMAIL_ACTIVATION_KEYWORDS || "activation,activation request,license request,licence request,.req"
@@ -344,7 +416,7 @@ function getSmtpConfig() {
       process.env.EMAIL_IMAP_PASSWORD ||
       process.env.IMAP_PASSWORD,
     tls: String(process.env.EMAIL_SMTP_TLS || process.env.SMTP_TLS || "true") !== "false",
-    fromName: process.env.EMAIL_FROM_NAME || "AR Infotech License Admin",
+    fromName: process.env.EMAIL_FROM_NAME || "Sathi Connect",
   };
 }
 
@@ -490,6 +562,29 @@ function getFirstValue(source, keys, fallback = "") {
   return fallback;
 }
 
+function resolvePartnerId(reference) {
+  const value = String(reference || "").trim();
+  if (!value) return null;
+
+  const normalizedValue = value.toLowerCase();
+  const partner = allRows(
+    `
+      SELECT id
+      FROM agents
+      WHERE
+        lower(coalesce(partner_id, '')) = ?
+        OR lower(coalesce(name, '')) = ?
+        OR lower(coalesce(firm_name, '')) = ?
+        OR lower(coalesce(email, '')) = ?
+      ORDER BY id DESC
+      LIMIT 1
+    `,
+    [normalizedValue, normalizedValue, normalizedValue, normalizedValue]
+  )[0];
+
+  return partner?.id || null;
+}
+
 function parseReqContent(content) {
   const trimmed = String(content || "").trim().replace(/^\uFEFF/, "");
   let parsed;
@@ -526,6 +621,15 @@ function parseReqContent(content) {
     company,
     email: getFirstValue(normalized, ["email", "customerEmail"]),
     phone: getFirstValue(normalized, ["phone", "mobile", "contact"]),
+    partnerReference: getFirstValue(normalized, [
+      "referenceId",
+      "reference",
+      "partnerId",
+      "partnerCode",
+      "partnerName",
+      "agentId",
+      "agentName",
+    ]),
     licenseNumber: getFirstValue(normalized, [
       "licenseNumber",
       "licenseNumbers",
@@ -551,6 +655,7 @@ function parseReqContent(content) {
 }
 
 function findOrCreateCustomer(request) {
+  const partnerId = resolvePartnerId(request.partnerReference);
   const existing = allRows(
     `
       SELECT id
@@ -562,7 +667,15 @@ function findOrCreateCustomer(request) {
     [request.customerName, request.company]
   )[0];
 
-  if (existing?.id) return existing.id;
+  if (existing?.id) {
+    if (partnerId) {
+      run("UPDATE customers SET agent_id = ? WHERE id = ?", [partnerId, existing.id]);
+    }
+    return {
+      customerId: existing.id,
+      partnerId,
+    };
+  }
 
   const createdAt = nowIso();
   run(
@@ -571,7 +684,7 @@ function findOrCreateCustomer(request) {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `,
     [
-      null,
+      partnerId,
       request.customerName,
       request.company,
       request.email,
@@ -581,7 +694,7 @@ function findOrCreateCustomer(request) {
     ]
   );
 
-  return allRows(
+  const customerId = allRows(
     `
       SELECT id
       FROM customers
@@ -591,6 +704,11 @@ function findOrCreateCustomer(request) {
     `,
     [createdAt]
   )[0]?.id;
+
+  return {
+    customerId,
+    partnerId,
+  };
 }
 
 function createActivationRequest(request, source) {
@@ -604,18 +722,20 @@ function createActivationRequest(request, source) {
     if (duplicate?.id) return false;
   }
 
-  const customerId = findOrCreateCustomer(request);
+  const linkedIds = findOrCreateCustomer(request);
   run(
     `
       INSERT INTO activation_requests (
-        customer_id, customer_name, company, email, phone, license_number,
+        customer_id, partner_id, partner_reference, customer_name, company, email, phone, license_number,
         machine_id, tally_license, start_date, end_date,
         source_email, source_subject, source_message_id, raw_request, status, created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     [
-      customerId || null,
+      linkedIds.customerId || null,
+      linkedIds.partnerId || null,
+      request.partnerReference,
       request.customerName,
       request.company,
       request.email,
@@ -791,7 +911,27 @@ function wrapBase64(value) {
   return String(value || "").replace(/.{1,76}/g, "$&\r\n").trimEnd();
 }
 
-function buildLicenseEmail({ to, customerName, company, license }) {
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildDetailRows(rows) {
+  return rows
+    .map(
+      ([label, value]) => `
+        <tr>
+          <td style="width: 230px; padding: 12px 18px 12px 0; border-top: 1px solid #e7edf5; color: #526985; font-weight: 700; vertical-align: top;">${escapeHtml(label)}</td>
+          <td style="padding: 12px 0; border-top: 1px solid #e7edf5; color: #001a3d; vertical-align: top;">${escapeHtml(value || "-")}</td>
+        </tr>`
+    )
+    .join("");
+}
+
+function buildLicenseEmail({ to, customerName, company, partnerName, license }) {
   const boundary = `AR-LICENSE-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
   const licenseNumber = String(license.licenseNumber || "license").replace(/[^\w.-]+/g, "_");
   const filename = `${licenseNumber}.lic`;
@@ -799,7 +939,7 @@ function buildLicenseEmail({ to, customerName, company, license }) {
   const textBody = [
     `Hello ${customerName || "Customer"},`,
     "",
-    "Your license activation has been activated. Use attachement file for activation lincense in app. ",
+    "Your license activation has been activated. Use attachement file for activation license in app. ",
     "",
     `License number: ${license.licenseNumber}`,
     `Tally serial number: ${license.tallyLicense}`,
@@ -810,7 +950,7 @@ function buildLicenseEmail({ to, customerName, company, license }) {
     "The generated license file is attached to this email.",
     "",
     "Regards,",
-    "AR Infotech",
+    partnerName || "Sathi Connect",
   ].join("\r\n");
 
   const headers = [
@@ -822,6 +962,50 @@ function buildLicenseEmail({ to, customerName, company, license }) {
   ].join("\r\n");
 
   return `${headers}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n${textBody}\r\n\r\n--${boundary}\r\nContent-Type: application/json; name="${filename}"\r\nContent-Disposition: attachment; filename="${filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapBase64(Buffer.from(license.licenseJson || "", "utf8").toString("base64"))}\r\n--${boundary}--\r\n`;
+}
+
+function buildPartnerWelcomeEmail({ partner }) {
+  const config = getSmtpConfig();
+  const subject = "Partner Registration - FlowupS Sathi Connect";
+  const rows = buildDetailRows([
+    ["Partner ID", partner.partnerId || partner.partnerCode],
+    ["Partner name", partner.name],
+    ["Firm name", partner.firmName],
+    ["Email", partner.email],
+    ["Phone number", partner.phone],
+    ["Support contacts", partner.supportContacts],
+    ["City", partner.city],
+    ["State", partner.state],
+    ["GSTIN", partner.gstin],
+    ["Tally partner type", partner.tallyPartnerType],
+  ]);
+  const htmlBody = `<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+  </head>
+  <body style="margin: 0; padding: 0; background: #f4f7fb; color: #001a3d; font-family: Arial, Helvetica, sans-serif;">
+    <div style="background: #f4f7fb; padding: 25px 16px;">
+      <div style="max-width: 720px; margin: 0 auto; background: #ffffff; border: 1px solid #d6e2f1; border-radius: 8px; padding: 26px 25px;">
+        <h1 style="margin: 0 0 18px; font-size: 24px; line-height: 1.25; color: #001a3d;">Partner Registration</h1>
+        <p style="margin: 0 0 22px; color: #243b63; font-size: 15px;">You have been added as a Tally Partner with FlowupS Sathi Connect.</p>
+        <table style="width: 100%; border-collapse: collapse; font-size: 15px;">${rows}</table>
+        <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid #e7edf5; color: #243b63; font-size: 15px;">Regards,<br />FlowupS Sathi Connect</div>
+      </div>
+    </div>
+  </body>
+</html>`;
+
+  return [
+    `From: "${encodeMailboxName(config.fromName)}" ${quoteAddress(config.user)}`,
+    `To: ${quoteAddress(partner.email)}`,
+    `Subject: ${subject}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/html; charset=utf-8",
+    "Content-Transfer-Encoding: 8bit",
+    "",
+    htmlBody,
+  ].join("\r\n");
 }
 
 async function sendEmail({ to, message }) {
@@ -846,7 +1030,7 @@ async function sendEmail({ to, message }) {
     client.buffer = "";
     client.socket.write(`${message.replace(/^\./gm, "..")}\r\n.\r\n`);
     await client.readResponse([250]);
-    await client.command("QUIT", [221]).catch(() => {});
+    await client.command("QUIT", [221]).catch(() => { });
     return { sent: true, error: "" };
   } catch (err) {
     return { sent: false, error: err.message || "Unable to send email" };
@@ -858,9 +1042,14 @@ async function sendEmail({ to, message }) {
 async function sendLicenseEmail(license) {
   const customer = allRows(
     `
-      SELECT name, company, email
+      SELECT
+        customers.name,
+        customers.company,
+        customers.email,
+        agents.name AS partnerName
       FROM customers
-      WHERE id = ?
+      LEFT JOIN agents ON agents.id = customers.agent_id
+      WHERE customers.id = ?
       LIMIT 1
     `,
     [Number(license.customerId)]
@@ -874,6 +1063,7 @@ async function sendLicenseEmail(license) {
     to: customer.email,
     customerName: customer.name,
     company: customer.company,
+    partnerName: license.partnerName || customer.partnerName,
     license,
   });
 
@@ -961,8 +1151,8 @@ async function processActivationEmails() {
 
       const bodyCandidates = subjectMatches
         ? parsedEmail.textBodies
-            .filter((body) => /machine id|tally serial|sathi licen[cs]e|customer name/i.test(body))
-            .map((body, index) => ({ filename: `email-body-${index + 1}.txt`, content: body }))
+          .filter((body) => /machine id|tally serial|sathi licen[cs]e|customer name|partner id/i.test(body))
+          .map((body, index) => ({ filename: `email-body-${index + 1}.txt`, content: body }))
         : [];
       const requestCandidates = [...parsedEmail.attachments, ...bodyCandidates];
 
@@ -1005,7 +1195,7 @@ async function processActivationEmails() {
     if (created > 0 && mainWindow) {
       mainWindow.webContents.send("activation-requests:changed", { created });
     }
-    await client.command("LOGOUT").catch(() => {});
+    await client.command("LOGOUT").catch(() => { });
   } catch (err) {
     emailWatchStatus.lastError = err.message || "Email watcher failed";
   } finally {
@@ -1037,7 +1227,9 @@ function registerIpcHandlers() {
         customers.phone,
         customers.notes,
         customers.created_at AS createdAt,
-        agents.name AS agentName
+        agents.name AS agentName,
+        agents.name AS partnerName,
+        agents.firm_name AS partnerFirmName
       FROM customers
       LEFT JOIN agents ON agents.id = customers.agent_id
       ORDER BY customers.id DESC
@@ -1046,37 +1238,77 @@ function registerIpcHandlers() {
 
   ipcMain.handle("agents:list", () =>
     allRows(`
-      SELECT id, name, email, phone, notes, created_at AS createdAt
+      SELECT
+        id,
+        partner_id AS partnerId,
+        firm_name AS firmName,
+        name,
+        email,
+        phone,
+        support_contacts AS supportContacts,
+        address,
+        city,
+        state,
+        gstin,
+        tally_partner_type AS tallyPartnerType,
+        notes,
+        created_at AS createdAt
       FROM agents
       ORDER BY id DESC
     `)
   );
 
-  ipcMain.handle("agents:create", (_event, agent) => {
+  ipcMain.handle("agents:create", async (_event, agent) => {
     const createdAt = nowIso();
     const name = String(agent.name || "").trim();
+    const firmName = String(agent.firmName || "").trim();
 
-    if (!name) {
-      throw new Error("Agent name is required");
+    if (!name || !firmName) {
+      throw new Error("Partner name and firm name are required");
     }
 
     run(
       `
-        INSERT INTO agents (name, email, phone, notes, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO agents (
+          partner_id, firm_name, name, email, phone,
+          support_contacts, address, city, state, gstin, tally_partner_type, notes, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
+        "",
+        firmName,
         name,
         String(agent.email || "").trim(),
         String(agent.phone || "").trim(),
+        String(agent.supportContacts || "").trim(),
+        String(agent.address || "").trim(),
+        String(agent.city || "").trim(),
+        String(agent.state || "").trim(),
+        String(agent.gstin || "").trim().toUpperCase(),
+        String(agent.tallyPartnerType || "").trim(),
         String(agent.notes || "").trim(),
         createdAt,
       ]
     );
 
-    return allRows(
+    const savedPartner = allRows(
       `
-        SELECT id, name, email, phone, notes, created_at AS createdAt
+        SELECT
+          id,
+          partner_id AS partnerId,
+          firm_name AS firmName,
+          name,
+          email,
+          phone,
+          support_contacts AS supportContacts,
+          address,
+          city,
+          state,
+          gstin,
+          tally_partner_type AS tallyPartnerType,
+          notes,
+          created_at AS createdAt
         FROM agents
         WHERE created_at = ?
         ORDER BY id DESC
@@ -1084,6 +1316,106 @@ function registerIpcHandlers() {
       `,
       [createdAt]
     )[0];
+
+    const partnerId = buildPartnerCode(savedPartner.id);
+    run("UPDATE agents SET partner_id = ? WHERE id = ?", [partnerId, savedPartner.id]);
+
+    const savedPartnerWithCode = {
+      ...savedPartner,
+      partnerId,
+    };
+    let email = { sent: false, error: "Partner email is missing" };
+    if (savedPartnerWithCode.email) {
+      email = await sendEmail({
+        to: savedPartnerWithCode.email,
+        message: buildPartnerWelcomeEmail({ partner: savedPartnerWithCode }),
+      });
+    }
+
+    return {
+      ...savedPartnerWithCode,
+      email,
+    };
+  });
+
+  ipcMain.handle("agents:update", (_event, agent) => {
+    const id = Number(agent.id);
+    const name = String(agent.name || "").trim();
+    const firmName = String(agent.firmName || "").trim();
+
+    if (!id || !name || !firmName) {
+      throw new Error("Partner id, name and firm name are required");
+    }
+
+    run(
+      `
+        UPDATE agents
+        SET
+          firm_name = ?,
+          name = ?,
+          email = ?,
+          phone = ?,
+          support_contacts = ?,
+          address = ?,
+          city = ?,
+          state = ?,
+          gstin = ?,
+          tally_partner_type = ?,
+          notes = ?
+        WHERE id = ?
+      `,
+      [
+        firmName,
+        name,
+        String(agent.email || "").trim(),
+        String(agent.phone || "").trim(),
+        String(agent.supportContacts || "").trim(),
+        String(agent.address || "").trim(),
+        String(agent.city || "").trim(),
+        String(agent.state || "").trim(),
+        String(agent.gstin || "").trim().toUpperCase(),
+        String(agent.tallyPartnerType || "").trim(),
+        String(agent.notes || "").trim(),
+        id,
+      ]
+    );
+
+    return allRows(
+      `
+        SELECT
+          id,
+          partner_id AS partnerId,
+          firm_name AS firmName,
+          name,
+          email,
+          phone,
+          support_contacts AS supportContacts,
+          address,
+          city,
+          state,
+          gstin,
+          tally_partner_type AS tallyPartnerType,
+          notes,
+          created_at AS createdAt
+        FROM agents
+        WHERE id = ?
+        LIMIT 1
+      `,
+      [id]
+    )[0];
+  });
+
+  ipcMain.handle("agents:delete", (_event, partnerId) => {
+    const id = Number(partnerId);
+    if (!id) {
+      throw new Error("Partner id is required");
+    }
+
+    run("UPDATE customers SET agent_id = NULL WHERE agent_id = ?", [id]);
+    run("UPDATE activation_requests SET partner_id = NULL WHERE partner_id = ?", [id]);
+    run("UPDATE licenses SET partner_id = NULL WHERE partner_id = ?", [id]);
+    run("DELETE FROM agents WHERE id = ?", [id]);
+    return { success: true, partnerId: id };
   });
 
   ipcMain.handle("customers:create", (_event, customer) => {
@@ -1162,28 +1494,100 @@ function registerIpcHandlers() {
   ipcMain.handle("licenses:create", async (_event, license) => {
     const createdAt = nowIso();
     const status = getLicenseStatus(license.endDate);
+    let linkedPartner = null;
+
+    if (license.partnerId) {
+      linkedPartner = allRows(
+        `
+          SELECT
+            agents.id AS partnerId,
+            agents.partner_id AS partnerCode,
+            agents.name AS partnerName,
+            agents.firm_name AS partnerFirmName,
+            agents.support_contacts AS partnerSupportContacts
+          FROM agents
+          WHERE agents.id = ?
+          LIMIT 1
+        `,
+        [Number(license.partnerId)]
+      )[0];
+    }
+
+    if (!linkedPartner && license.requestId) {
+      linkedPartner = allRows(
+        `
+          SELECT
+            agents.id AS partnerId,
+            agents.partner_id AS partnerCode,
+            agents.name AS partnerName,
+            agents.firm_name AS partnerFirmName,
+            agents.support_contacts AS partnerSupportContacts
+          FROM activation_requests
+          LEFT JOIN agents ON agents.id = activation_requests.partner_id
+          WHERE activation_requests.id = ?
+          LIMIT 1
+        `,
+        [Number(license.requestId)]
+      )[0];
+    }
+
+    if (!linkedPartner) {
+      linkedPartner = allRows(
+        `
+          SELECT
+            agents.id AS partnerId,
+            agents.partner_id AS partnerCode,
+            agents.name AS partnerName,
+            agents.firm_name AS partnerFirmName,
+            agents.support_contacts AS partnerSupportContacts
+          FROM customers
+          LEFT JOIN agents ON agents.id = customers.agent_id
+          WHERE customers.id = ?
+          LIMIT 1
+        `,
+        [Number(license.customerId)]
+      )[0];
+    }
+
+    const finalLicense = await generateSignedLicense({
+      ...license,
+      partnerCode: linkedPartner?.partnerCode || "",
+      partnerName: linkedPartner?.partnerName || "",
+      partnerFirmName: linkedPartner?.partnerFirmName || "",
+      partnerSupportContacts: linkedPartner?.partnerSupportContacts || "",
+    });
 
     run(
       `
         INSERT INTO licenses (
-          customer_id, license_number, machine_id, tally_license,
+          customer_id, partner_id, partner_code, partner_name, license_number, machine_id, tally_license,
           start_date, end_date, license_key, license_json, status, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
         Number(license.customerId),
-        String(license.licenseNumber || "").trim(),
-        String(license.machineId || "").trim(),
-        String(license.tallyLicense || "").trim(),
-        license.startDate,
-        license.endDate,
-        license.licenseKey,
-        license.licenseJson,
+        linkedPartner?.partnerId || null,
+        linkedPartner?.partnerCode || "",
+        linkedPartner?.partnerName || "",
+        finalLicense.payload.licenseNumber,
+        finalLicense.payload.machineId,
+        finalLicense.payload.tallyLicense,
+        finalLicense.payload.startDate,
+        finalLicense.payload.endDate,
+        finalLicense.licenseKey,
+        finalLicense.licenseJson,
         status,
         createdAt,
       ]
     );
+
+    if (linkedPartner?.partnerId) {
+      run("UPDATE customers SET agent_id = ? WHERE id = ?", [
+        linkedPartner.partnerId,
+        Number(license.customerId),
+      ]);
+    }
 
     if (license.requestId) {
       run(
@@ -1192,9 +1596,19 @@ function registerIpcHandlers() {
       );
     }
 
-    const email = await sendLicenseEmail(license);
+    const email = await sendLicenseEmail({
+      ...license,
+      licenseNumber: finalLicense.payload.licenseNumber,
+      machineId: finalLicense.payload.machineId,
+      tallyLicense: finalLicense.payload.tallyLicense,
+      startDate: finalLicense.payload.startDate,
+      endDate: finalLicense.payload.endDate,
+      licenseJson: finalLicense.licenseJson,
+      partnerName: linkedPartner?.partnerName || "",
+      partnerSupportContacts: linkedPartner?.partnerSupportContacts || "",
+    });
 
-    return { ok: true, email };
+    return { ok: true, email, generatedLicense: finalLicense };
   });
 
   ipcMain.handle("licenses:update", (_event, license) => {
@@ -1241,6 +1655,9 @@ function registerIpcHandlers() {
       SELECT
         licenses.id,
         licenses.customer_id AS customerId,
+        licenses.partner_id AS partnerDbId,
+        licenses.partner_code AS partnerCode,
+        licenses.partner_name AS partnerName,
         licenses.license_number AS licenseNumber,
         licenses.machine_id AS machineId,
         licenses.tally_license AS tallyLicense,
@@ -1251,9 +1668,11 @@ function registerIpcHandlers() {
         licenses.status,
         licenses.created_at AS createdAt,
         customers.name AS customerName,
-        customers.company AS company
+        customers.company AS company,
+        agents.firm_name AS partnerFirmName
       FROM licenses
       JOIN customers ON customers.id = licenses.customer_id
+      LEFT JOIN agents ON agents.id = customers.agent_id
       ORDER BY licenses.id DESC
     `).map((row) => ({
       ...row,
@@ -1266,6 +1685,8 @@ function registerIpcHandlers() {
       SELECT
         activation_requests.id,
         activation_requests.customer_id AS customerId,
+        activation_requests.partner_id AS partnerDbId,
+        activation_requests.partner_reference AS partnerReference,
         activation_requests.customer_name AS customerName,
         activation_requests.company,
         activation_requests.email,
@@ -1278,8 +1699,12 @@ function registerIpcHandlers() {
         activation_requests.source_email AS sourceEmail,
         activation_requests.source_subject AS sourceSubject,
         activation_requests.status,
-        activation_requests.created_at AS createdAt
+        activation_requests.created_at AS createdAt,
+        agents.partner_id AS partnerCode,
+        agents.name AS partnerName,
+        agents.firm_name AS partnerFirmName
       FROM activation_requests
+      LEFT JOIN agents ON agents.id = activation_requests.partner_id
       WHERE activation_requests.status = 'Pending'
       ORDER BY activation_requests.id DESC
     `)
@@ -1343,7 +1768,7 @@ function createWindow() {
   if (isDev) {
     mainWindow.loadURL("http://localhost:5174");
   } else {
-    mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
+    mainWindow.loadFile(path.join(process.resourcesPath, "frontend/dist/index.html"));
   }
 
   mainWindow.once("ready-to-show", () => {

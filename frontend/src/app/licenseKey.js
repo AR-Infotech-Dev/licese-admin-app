@@ -52,8 +52,12 @@ export const createLicensePayload = (form) => ({
   startDate: form.startDate,
   endDate: form.endDate,
   tallyLicense: form.tallyLicense.trim().toUpperCase(),
+  partnerId: String(form.partnerCode || form.partnerId || "").trim(),
+  partnerName: String(form.partnerName || "").trim(),
+  partnerFirmName: String(form.partnerFirmName || "").trim(),
+  partnerSupportContacts: String(form.partnerSupportContacts || form.supportContacts || "").trim(),
   issuedAt: new Date().toISOString(),
-  issuer: "AR Infotech",
+  issuer: "Sathi Connect",
 });
 
 export const generateLicenseKey = async (form) => {
